@@ -302,8 +302,15 @@ def build_open_share_body(identity: MemberIdentity, c1: int | None = None, log=N
     share = make_decryption_share(s_i, index, target, h_i)
     del s_i
     if log:
-        log.info("%s share for %s verified against the signed commitments; "
-                 "decryption share with proof ready", identity.name, vault.generation)
+        proof = share.proof
+        # Show the values involved next to the check, as the Overview requires;
+        # s_i stays private, but d_i and the proof are public and safe to log.
+        log.info("%s share for %s verified against signed commitments: "
+                 "d=%s... T1=%s... T2=%s... e=%s... z=%s...",
+                 identity.name, vault.generation,
+                 hex_element(share.d)[:8], hex_element(proof.T1)[:8],
+                 hex_element(proof.T2)[:8], hex_element(proof.e)[:8],
+                 hex_element(proof.z)[:8])
     return {"generation": vault.generation, "c1": hex_element(target),
             **share.to_dict()}
 
