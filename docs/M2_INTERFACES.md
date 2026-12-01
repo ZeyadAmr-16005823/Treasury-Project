@@ -299,6 +299,30 @@ Server (Member 2) handler for `op == "open-share"` via `TreasuryServer(request_h
 Any reply fields beyond `type/ok/seq` (e.g. `{"status": "waiting (2/3)"}` or
 `{"status": "opened", "used": [1, 3, 5]}`) are printed by the member as `server reply: …`.
 
+### 9.3 Server behaviour (Member 2, `server.py`)
+
+`TreasuryServer` registers `VaultOpening.handle` for `open-share`. The M1 checks run first (login,
+certified name, signature, sequence number). Then, under one lock shared by all connections:
+
+1. `load_public_vault` is called for every share, so a new `--force` generation is picked up without
+   a restart; pending shares of an older generation are discarded.
+2. Rejected with `ok: false` (connection closed, nothing counted): body fields other than
+   `generation, c1, index, d, proof`; wrong `generation` or `c1`; `index` not the certified member's;
+   malformed or non-group `d`; and in secure mode a missing, malformed or invalid proof. The other
+   accepted shares stay in the round, so honest members can still complete it.
+3. Each member counts once per round; a repeat is acknowledged but not counted again.
+4. At `t` accepted shares: `threshold_decrypt` then `decrypt_vault`. The round ends whether this
+   succeeds or fails, and the next share starts a new one (so another subset can be demonstrated).
+
+| Reply fields (besides `type/ok/seq`) | Meaning |
+|---|---|
+| `{"status": "waiting (k/t)"}` | share accepted, more needed |
+| `{"status": "opened", "used": [i, ...]}` | vault decrypted; the plaintext appears only in the server log |
+| `{"status": "failed", "used": [i, ...], "detail": str}` | combination gave a wrong `m` (A5 weak mode) |
+
+`--weak no-proof` ignores the `proof` field completely (it may be missing, null or garbage). All other
+checks stay enabled. The server never reads a share file and never logs `m` or the vault key.
+
 ## 10. Tests
 
 Member 1 owns unit tests: all ten 3-of-5 subsets, `(2,4)` generic helper test, sub-threshold proof via

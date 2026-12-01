@@ -270,7 +270,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.attack == "A3":
         log.info("A3 is a standalone demo: python -m attacks.a3_short_challenge")
         return 0
-    log.info("%s is not implemented in Milestone 1 (A5 arrives with Milestone 2)", args.attack)
+    if args.attack == "A5":
+        log.info("A5 is a cheating member, not a proxy; server side: "
+                 "python -m treasury.server --weak no-proof")
+        return 1
+    log.info("%s is not implemented", args.attack)
     return 1
 
 

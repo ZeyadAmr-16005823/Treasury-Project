@@ -102,6 +102,36 @@ One-command scripted demo (temporary identities, does not touch `runtime/`):
 python -m attacks.a1_unsigned_handshake
 ```
 
+## Run Milestone 2 (open the vault with any 3 of 5)
+
+After the identity setup above, the founder creates the shares and the encrypted vault once
+(add `--force` to publish a new generation):
+
+```bash
+python -m treasury.founder --setup-vault
+```
+
+Terminal 1:
+
+```bash
+python -m treasury.server
+```
+
+Terminal 2 (any three members, one after another):
+
+```bash
+python -m treasury.member --name M1 --open     # server reply: waiting (1/3)
+python -m treasury.member --name M3 --open     # server reply: waiting (2/3)
+python -m treasury.member --name M5 --open     # server reply: opened
+```
+
+The server logs each proof check and prints the decrypted vault text. With only two members the
+vault stays closed. A bad or missing proof is rejected and the round continues with the other
+members.
+
+For the A5 comparison start the server with `python -m treasury.server --weak no-proof`: proofs are
+not checked, so a corrupted share is combined and the vault decryption fails.
+
 ## Project layout
 
 ```text
@@ -119,7 +149,7 @@ treasury/
   opening.py         Milestone 2 verifiable decryption TODOs
   voting.py          Milestone 3 encrypted ballot TODOs
   handshake.py       Signed ephemeral ECDH handshake (Member 2)
-  server.py          Threaded secure server: registration, login, signed requests (Member 2)
+  server.py          Secure server: registration, login, signed requests, vault opening (Member 2)
   member.py          Member client flow (Member 3)
   founder.py         Founder CA setup and certificate issuance (Member 1)
   mallory.py         Attack harness: A1 MITM proxy (Member 2)

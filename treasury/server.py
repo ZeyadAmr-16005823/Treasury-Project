@@ -1,4 +1,4 @@
-"""Treasury server (Member 2): signed handshake, secure channel, login and requests.
+"""Treasury server (Member 2): handshake, secure channel, login, requests, vault opening.
 
 Setup (once, before the founder signs certificates):
 
@@ -10,6 +10,7 @@ Normal run / attack demos:
     python -m treasury.server --weak unsigned-handshake     # A1 (with Mallory on 6000)
     python -m treasury.server --weak short-challenge        # A3 (4-bit login challenge)
     python -m treasury.server --weak no-encryption          # plain capture only
+    python -m treasury.server --weak no-proof               # A5 (Milestone 2)
 
 Each connection runs in its own thread:
 
@@ -25,6 +26,11 @@ Server-side state in ``runtime/data/server/`` (lock + temp file + os.replace):
     private.pem          server identity key (never logged, never shared)
     registrations.json   {member: X_M hex}  - the first X_M per certified name
     sequences.json       {member: last accepted request seq}  - survives restarts
+
+Milestone 2 vault opening: members send ``open-share`` signed requests. The server
+checks the founder-signed public vault, binds each share to the certified member,
+verifies its proof with ``opening.py`` and, once ``t`` shares are accepted,
+combines them and decrypts ``vault.enc``. It never reads any member's share file.
 """
 import argparse
 import json
@@ -50,15 +56,25 @@ from .handshake import HandshakeError, SessionContext, server_handshake
 from .logging_utils import get_logger
 from .login import (generate_challenge, verify_interactive_login,
                     verify_noninteractive_login)
+from .opening import (DecryptionShare, OpeningError, PublicVault, decrypt_vault,
+                      decryption_challenge, load_public_vault, member_index,
+                      public_share_key, threshold_decrypt, verify_decryption_share)
 from .requests import verify_request
 
 SERVER_NAME = "server"
 MAX_HEX_CHARS = 2048  # generous bound for 2048-bit group elements
 _HEX = frozenset("0123456789abcdef")
+OPEN_OP = "open-share"
+OPEN_BODY_REQUIRED = frozenset({"generation", "c1", "index", "d"})
+OPEN_BODY_ALLOWED = OPEN_BODY_REQUIRED | {"proof"}
 
 
 class SessionClosed(Exception):
     """Raised by a handler to end the session after its reply was sent."""
+
+
+class RequestRejected(Exception):
+    """A request handler refuses an authentic request; the reply is ``ok: false``."""
 
 
 # -- file locations ----------------------------------------------------------------
@@ -245,6 +261,128 @@ def default_request_handler(name: str, request: dict, log) -> dict:
     return {}
 
 
+# -- Milestone 2: threshold opening of the vault --------------------------------------------
+def _prefix(value: int) -> str:
+    """First 8 significant hex digits of a public protocol value, for the logs.
+
+    Leading zeros are dropped: the 256-bit challenge ``e`` would otherwise always
+    print as 00000000 in the fixed 512-character encoding.
+    """
+    return format(value, "x")[:8]
+
+
+class VaultOpening:
+    """Collect decryption shares and open the vault once ``t`` of them are accepted.
+
+    One round is shared by all connections. It holds at most one share per member
+    and ends when ``t`` shares are accepted, whether decryption succeeds or not;
+    the next share then starts a new round. A new vault generation discards the
+    pending shares. All cryptography is done by ``opening.py``.
+
+    ``--weak no-proof`` (attack A5) is the only weak path: proofs are neither
+    required nor checked, so a corrupted share is combined and spoils the result.
+    """
+
+    def __init__(self, founder_public_key, data_dir: Path, weak: set[str] | None = None):
+        self.founder_public_key = founder_public_key
+        self.data_dir = Path(data_dir)
+        self.verify_proofs = "no-proof" not in set(weak or ())
+        self.last_opened: tuple[list[int], bytes] | None = None  # (indices used, plaintext)
+        self._lock = threading.Lock()
+        self._generation: str | None = None
+        self._shares: dict[int, DecryptionShare] = {}
+
+    @property
+    def pending(self) -> list[int]:
+        with self._lock:
+            return sorted(self._shares)
+
+    def handle(self, name: str, request: dict, log) -> dict:
+        """Request handler for ``open-share``; returns the extra reply fields."""
+        with self._lock:
+            try:
+                vault = load_public_vault(self.founder_public_key, self.data_dir)
+            except OpeningError as exc:
+                raise RequestRejected(f"vault is not available: {exc}") from exc
+            if vault.generation != self._generation:
+                if self._shares:
+                    log.warning("vault generation is now %s; discarding %d pending share(s)",
+                                vault.generation, len(self._shares))
+                self._generation, self._shares = vault.generation, {}
+
+            share = self._check_share(name, request["body"], vault, log)
+            if share.index in self._shares:
+                log.info("%s already has a share in this round; the repeat is not counted", name)
+            else:
+                self._shares[share.index] = share
+            if len(self._shares) < vault.t:
+                status = f"waiting ({len(self._shares)}/{vault.t})"
+                log.info("vault opening %s: %s, have shares from %s", vault.generation, status,
+                         ", ".join(f"M{i}" for i in sorted(self._shares)))
+                return {"status": status}
+            return self._open(vault, log)
+
+    def _check_share(self, name: str, body: dict, vault: PublicVault, log) -> DecryptionShare:
+        """Bind the share to this ciphertext and this member, then check its proof."""
+        if not OPEN_BODY_REQUIRED <= set(body) <= OPEN_BODY_ALLOWED:
+            raise RequestRejected("open-share body must be generation, c1, index, d and proof")
+        if body["generation"] != vault.generation:
+            raise RequestRejected("share is for a different vault generation")
+        if body["c1"] != vault.c1_hex:
+            raise RequestRejected("share is for a different ciphertext (c1 mismatch)")
+        try:
+            index = member_index(name)
+        except OpeningError as exc:
+            raise RequestRejected(str(exc)) from exc
+        if type(body["index"]) is not int or body["index"] != index:
+            raise RequestRejected("share index does not match the certified member")
+        if index > vault.n:
+            raise RequestRejected("member holds no share of this vault")
+
+        fields = ("index", "d", "proof") if self.verify_proofs else ("index", "d")
+        try:
+            share = DecryptionShare.from_dict({k: body[k] for k in fields if k in body})
+        except OpeningError as exc:
+            raise RequestRejected(f"malformed decryption share: {exc}") from exc
+        if not is_valid_element(share.d):
+            raise RequestRejected("d is not a valid group element")
+
+        if not self.verify_proofs:
+            log.warning("WEAK no-proof: accepting d_%d=%s... from %s WITHOUT checking any proof",
+                        index, _prefix(share.d), name)
+            return share
+        if share.proof is None:
+            raise RequestRejected("missing decryption proof")
+        proof = share.proof
+        h_i = public_share_key(index, vault.commitments)
+        valid = verify_decryption_share(share, vault.c1, h_i)
+        recomputed = decryption_challenge(index, vault.c1, h_i, share.d, proof.T1, proof.T2)
+        log.info("proof check %s: h=%s... d=%s... T1=%s... T2=%s... z=%s... e=%s... "
+                 "recomputed e=%s... -> %s", name, _prefix(h_i), _prefix(share.d),
+                 _prefix(proof.T1), _prefix(proof.T2), _prefix(proof.z), _prefix(proof.e),
+                 _prefix(recomputed), "VALID" if valid else "INVALID")
+        if not valid:
+            raise RequestRejected("invalid decryption proof")
+        return share
+
+    def _open(self, vault: PublicVault, log) -> dict:
+        shares, self._shares = list(self._shares.values()), {}  # the round ends either way
+        indices = sorted(s.index for s in shares)
+        try:
+            result = threshold_decrypt(vault.c1, vault.c2, vault.commitments, shares,
+                                       vault.t, vault.n, verify_proofs=self.verify_proofs)
+            plaintext = decrypt_vault(result.m, vault)
+        except OpeningError as exc:
+            log.error("vault opening FAILED with shares from %s: %s",
+                      ", ".join(f"M{i}" for i in indices), exc)
+            return {"status": "failed", "used": indices, "detail": str(exc)}
+        self.last_opened = (result.used, plaintext)
+        log.info("vault OPENED (%s) with shares from %s: %s", vault.generation,
+                 ", ".join(f"M{i}" for i in result.used),
+                 plaintext.decode("utf-8", errors="replace").strip())
+        return {"status": "opened", "used": result.used}
+
+
 # -- one connection ----------------------------------------------------------------------
 @dataclass
 class Session:
@@ -280,7 +418,8 @@ class TreasuryServer:
         self.host, self.port = host, port
         self.registrations = RegistrationStore(paths.registrations)
         self.sequences = SequenceStore(paths.sequences)
-        self.request_handlers = dict(request_handlers or {})
+        self.vault_opening = VaultOpening(identity.founder_public_key, paths.data_dir, self.weak)
+        self.request_handlers = {OPEN_OP: self.vault_opening.handle, **(request_handlers or {})}
         self._issued_nonces: set[str] = set()
         self._nonce_lock = threading.Lock()
         self._listener: socket.socket | None = None
@@ -505,7 +644,10 @@ class TreasuryServer:
             self._fail(session, "request-result",
                        "invalid request signature or replayed/old sequence number", seq=seq)
         handler = self.request_handlers.get(request["op"], default_request_handler)
-        result = handler(session.name, request, self.log) or {}
+        try:
+            result = handler(session.name, request, self.log) or {}
+        except RequestRejected as exc:
+            self._fail(session, "request-result", str(exc), seq=seq)
         session.send({"type": "request-result", "ok": True, "seq": seq, **result})
 
 
