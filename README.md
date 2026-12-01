@@ -125,12 +125,28 @@ python -m treasury.member --name M3 --open     # server reply: waiting (2/3)
 python -m treasury.member --name M5 --open     # server reply: opened
 ```
 
+Repeat with a different subset to show that both give the same decrypted file:
+
+```bash
+python -m treasury.member --name M2 --open     # server reply: waiting (1/3)
+python -m treasury.member --name M4 --open     # server reply: waiting (2/3)
+python -m treasury.member --name M5 --open     # server reply: opened
+```
+
 The server logs each proof check and prints the decrypted vault text. With only two members the
 vault stays closed. A bad or missing proof is rejected and the round continues with the other
-members.
+members. The threshold `t` and member count `n` are read from the signed vault
+(`python -m treasury.founder --setup-vault --t 2 --n 4`), so no server change is needed for other
+values.
 
 For the A5 comparison start the server with `python -m treasury.server --weak no-proof`: proofs are
-not checked, so a corrupted share is combined and the vault decryption fails.
+not checked, so a corrupted share is combined and the vault decryption fails. The corrupted share
+is `d₃·g mod p` with the `proof` field removed; it is submitted by Member 4's A5 module
+(`python -m attacks.a5_cheating_member`, owned by Member 4 and delivered in his M2 PR). Restart the
+server without `--weak` and send the same request: the server logs `proof check ... INVALID` and
+replies `invalid decryption proof`, and the vault opens with the remaining honest members. The
+unit tests reproduce both sides through the real channel, login, signed requests and server
+(`tests/test_server_m2.py`).
 
 ## Project layout
 

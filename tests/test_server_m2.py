@@ -18,6 +18,7 @@ from unittest import mock
 from treasury import founder, member
 from treasury.group import G, P
 from treasury.handshake import client_handshake
+from treasury.opening import load_public_vault
 from treasury.server import (OPEN_OP, RequestRejected, ServerPaths, TreasuryServer,
                              VaultOpening, init_identity, load_identity)
 from treasury.sharing import hex_element
@@ -280,6 +281,41 @@ class OpeningOverTheNetworkTests(VaultTestCase):
         self.send(server, "M3", self.corrupted_body("M3", with_proof=False))
         self.send(server, "M1")
         self.assertEqual(self.send(server, "M2")["status"], "failed")
+
+
+class CustomThresholdTests(VaultTestCase):
+    """The examiner may change t/n: the server must follow the signed vault, not 3/5."""
+
+    def setUp(self):
+        # Reuse VaultTestCase with a 2-of-4 vault published before the server is built.
+        super().setUp()
+        founder.setup_vault(mock.Mock(), t=2, n=4, force=True)
+        self.opening = VaultOpening(self.identity.founder_public_key, self.root)
+
+    def submit(self, name, body=None):
+        body = body if body is not None else member.build_open_share_body(member.load_identity(name))
+        return self.opening.handle(name, {"op": OPEN_OP, "body": body}, self.log)
+
+    def test_two_of_four_opens_with_the_same_plaintext(self):
+        vault = load_public_vault(self.identity.founder_public_key, self.root)
+        self.assertEqual((vault.t, vault.n), (2, 4))
+        self.assertEqual(self.submit("M2")["status"], "waiting (1/2)")
+        reply = self.submit("M4")
+        self.assertEqual((reply["status"], reply["used"]), ("opened", [2, 4]))
+        self.assertEqual(self.opening.last_opened[1], founder.VAULT_PLAINTEXT)
+
+    def test_single_share_cannot_open_a_two_of_four_vault(self):
+        self.assertEqual(self.submit("M1")["status"], "waiting (1/2)")
+        self.assertEqual(self.opening.pending, [1])
+        self.assertIsNone(self.opening.last_opened)
+
+    def test_index_beyond_n_has_no_share_to_submit(self):
+        forged = member.build_open_share_body(member.load_identity("M1"))
+        forged["index"] = 5  # M5 is certified but this vault only has n=4 shares
+        with self.assertRaises(RequestRejected) as caught:
+            self.submit("M5", forged)
+        self.assertIn("no share", str(caught.exception))
+        self.assertEqual(self.opening.pending, [])
 
 
 if __name__ == "__main__":

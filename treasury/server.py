@@ -327,17 +327,22 @@ class VaultOpening:
         if not OPEN_BODY_REQUIRED <= set(body) <= OPEN_BODY_ALLOWED:
             raise RequestRejected("open-share body must be generation, c1, index, d and proof")
         if body["generation"] != vault.generation:
-            raise RequestRejected("share is for a different vault generation")
+            # Print both values next to the check, as the Overview requires.
+            raise RequestRejected("share is for a different vault generation: got %s, active %s"
+                                  % (str(body["generation"])[:32], vault.generation))
         if body["c1"] != vault.c1_hex:
-            raise RequestRejected("share is for a different ciphertext (c1 mismatch)")
+            raise RequestRejected("share is for a different ciphertext (c1 mismatch): "
+                                  "got %s..., active %s..."
+                                  % (str(body["c1"])[:8], vault.c1_hex[:8]))
         try:
             index = member_index(name)
         except OpeningError as exc:
             raise RequestRejected(str(exc)) from exc
         if type(body["index"]) is not int or body["index"] != index:
-            raise RequestRejected("share index does not match the certified member")
+            raise RequestRejected("share index %s does not match the certified member index %s"
+                                  % (body["index"], index))
         if index > vault.n:
-            raise RequestRejected("member holds no share of this vault")
+            raise RequestRejected("member M%d holds no share of this n=%d vault" % (index, vault.n))
 
         fields = ("index", "d", "proof") if self.verify_proofs else ("index", "d")
         try:
@@ -345,7 +350,7 @@ class VaultOpening:
         except OpeningError as exc:
             raise RequestRejected(f"malformed decryption share: {exc}") from exc
         if not is_valid_element(share.d):
-            raise RequestRejected("d is not a valid group element")
+            raise RequestRejected("d=%s... is not a valid group element" % _prefix(share.d))
 
         if not self.verify_proofs:
             log.warning("WEAK no-proof: accepting d_%d=%s... from %s WITHOUT checking any proof",

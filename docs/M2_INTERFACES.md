@@ -289,12 +289,14 @@ member's ECDSA key, protected by the sequence number, and travels inside the AES
 Member command: `python -m treasury.member --name M3 --open`. Before sending, the member checks the
 public vault and its own share; `s_i` is never sent or logged.
 
-Server (Member 2) handler for `op == "open-share"` via `TreasuryServer(request_handlers=...)`:
+Server (Member 2) handler for `op == "open-share"` (registered inside `TreasuryServer`):
 1. reject if `body["index"] != member_index(session name)`, or `generation` / `c1` do not match the
    ciphertext being opened;
 2. `DecryptionShare.from_dict({index, d, proof})`, keep at most one share per member;
-3. call `threshold_decrypt(..., verify_proofs="no-proof" not in weak)`; on `OpeningError`, reply
-   with a waiting status; on success call `decrypt_vault(result.m, vault)`.
+3. call `threshold_decrypt(..., verify_proofs="no-proof" not in weak)`. Fewer than `t` valid shares
+   keeps the round open with a waiting reply; as soon as `t` shares are accepted, call
+   `decrypt_vault(result.m, vault)` and reply `opened`, or `failed` if the recovered `m` is wrong.
+   See §9.3 for the exact statuses and rejection rules.
 
 Any reply fields beyond `type/ok/seq` (e.g. `{"status": "waiting (2/3)"}` or
 `{"status": "opened", "used": [1, 3, 5]}`) are printed by the member as `server reply: …`.
