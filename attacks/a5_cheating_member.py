@@ -285,7 +285,8 @@ def main(argv: list[str] | None = None) -> int:
             outcome = run_live_demo(log, host=args.host, port=args.port,
                                     expect=args.expect, name=args.name,
                                     timeout=args.timeout)
-        except (member.MemberError, OSError, RuntimeError, ValueError) as exc:
+        except (member.MemberError, member.OpeningError, member.ChannelError,
+                member.ProtocolError, OSError, RuntimeError, ValueError) as exc:
             log.error("A5 live attack did not reach the expected outcome: %s", exc)
             return 1
         if outcome.expect == "secure":
