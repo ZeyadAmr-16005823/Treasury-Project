@@ -2,15 +2,19 @@
 import io
 import json
 import logging
+import socket
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
 from attacks.a5_cheating_member import (corrupt_share_body, honest_body,
-                                        run_secure_demo, run_weak_demo,
+                                        run_live_demo, run_secure_demo, run_weak_demo,
                                         setup_world, temporary_data_dir)
 from treasury import founder, member
 from treasury.group import G, P, is_valid_element
+from treasury.handshake import client_handshake
+from treasury.server import (OPEN_OP, ServerPaths, TreasuryServer, load_identity)
 
 
 def quiet_logger(name, stream=None):
@@ -91,6 +95,64 @@ class A5CheatingMemberTests(unittest.TestCase):
                 self.assertEqual(founder.CURRENT_FILE, nested / "vault" / "current.json")
         self.assertEqual(member.DATA_DIR, member_before)
         self.assertEqual(founder.DATA_DIR, founder_before)
+
+
+class A5LiveTests(unittest.TestCase):
+    """The graded mode: M3 sends the forged share to a real running server."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="a5-live-")
+        cls.root = Path(cls.tmp.name)
+        cls.context = temporary_data_dir(cls.root)
+        cls.context.__enter__()
+        cls.addClassCleanup(cls.context.__exit__, None, None, None)
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.log = quiet_logger("live")
+        cls.world = setup_world(cls.root, cls.log)
+        cls.paths = ServerPaths(cls.root)
+        cls.identity = load_identity(cls.paths)
+
+    def start(self, weak=frozenset()):
+        server = TreasuryServer(self.identity, self.paths, self.log,
+                                weak=set(weak), port=0)
+        server.start_background()
+        self.addCleanup(server.stop)
+        return server
+
+    def honest_send(self, server, name):
+        identity = member.load_identity(name)
+        body = member.build_open_share_body(identity)
+        with closing(socket.create_connection(("127.0.0.1", server.port), timeout=20)) as sock:
+            sock.settimeout(20)
+            return member.run_session(sock, identity, quiet_logger("member"),
+                                      handshake=client_handshake,
+                                      requests=[(OPEN_OP, body)])[0]
+
+    def test_live_secure_server_rejects_forged_m3_then_opens(self):
+        server = self.start()
+        outcome = run_live_demo(self.log, host="127.0.0.1", port=server.port,
+                                expect="secure")
+        self.assertFalse(outcome.accepted)
+        self.assertIn("missing decryption proof", outcome.rejected)
+
+        self.honest_send(server, "M1")
+        self.honest_send(server, "M2")
+        self.assertEqual(self.honest_send(server, "M4")["status"], "opened")
+        self.assertEqual(server.vault_opening.last_opened, ([1, 2, 4], founder.VAULT_PLAINTEXT))
+
+    def test_live_weak_server_accepts_forged_m3_then_opening_fails(self):
+        server = self.start({"no-proof"})
+        outcome = run_live_demo(self.log, host="127.0.0.1", port=server.port,
+                                expect="weak")
+        self.assertTrue(outcome.accepted)
+        self.assertTrue(outcome.status.startswith("waiting"))
+        self.assertEqual(outcome.used, ())
+
+        self.honest_send(server, "M1")
+        reply = self.honest_send(server, "M2")
+        self.assertEqual((reply["status"], reply["used"]), ("failed", [1, 2, 3]))
+        self.assertIsNone(server.vault_opening.last_opened)
 
 
 if __name__ == "__main__":

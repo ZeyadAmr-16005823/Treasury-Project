@@ -7,22 +7,29 @@ element) and multiply it by the generator.
 
 The corrupted share is still a valid group element, so it cannot be rejected by
 format checks; only the Chaum-Pedersen proof binds ``d_i`` to the committed
-share key ``h_i``. This module sends ``d_3 * g`` for M3 with the proof omitted,
-first against the secure server (rejected) and then against ``--weak no-proof``
-(accepted, vault will not open).
+share key ``h_i``. This module sends ``d_3 * g`` for M3 with the proof omitted.
 
-The demonstration is self-contained in a temporary directory and uses the real
-founder, member and server-side opening code. It never reads ``runtime/data``.
+Two modes:
 
-Run from the repository root with either:
+* ``--live`` (the graded four-step demonstration) acts as M3 and sends the forged
+  share to a running ``python -m treasury.server`` over the normal M1 secure
+  channel, login and signed request. Run it against the secure server first
+  (rejected) and then against ``--weak no-proof`` (accepted, vault fails).
+* no ``--live`` is a self-contained offline simulation in a temporary directory
+  that uses the real founder, member and server-side opening code. It never
+  reads or writes ``runtime/data`` and is what the unit tests exercise.
 
-    python -m attacks.a5_cheating_member
-    python attacks/a5_cheating_member.py
+Run from the repository root, for example:
+
+    python -m attacks.a5_cheating_member --live --expect secure
+    python -m attacks.a5_cheating_member --live --expect weak
+    python -m attacks.a5_cheating_member            # offline simulation
 """
 import argparse
+import socket
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -31,8 +38,10 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from treasury import founder, member
+from treasury.config import HOST, SERVER_PORT, SOCKET_TIMEOUT_SECONDS
 from treasury.crypto_utils import load_public_key
 from treasury.group import G, P
+from treasury.handshake import client_handshake
 from treasury.logging_utils import get_logger
 from treasury.server import (OPEN_OP, RequestRejected, ServerPaths, VaultOpening,
                              init_identity as init_server_identity)
@@ -57,6 +66,17 @@ class DemoOutcome:
     opened: bool
     plaintext_ok: bool
     rejected: str = ""
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class LiveOutcome:
+    """Result of sending the forged share to a running treasury server."""
+    expect: str
+    accepted: bool
+    rejected: str = ""
+    status: str = ""
+    used: tuple[int, ...] = ()
     detail: str = ""
 
 
@@ -120,6 +140,25 @@ def corrupt_share_body(body: dict, *, p: int = P, g: int = G) -> dict:
     return forged
 
 
+def _prefix(value: str) -> str:
+    return value[:8] if isinstance(value, str) else str(value)[:8]
+
+
+def _log_forgery(log, honest: dict, forged: dict) -> None:
+    """Show what the cheating member computes and sends (no private values)."""
+    index = honest.get("index", "i")
+    log.info("A5: honest d_%s = %s...", index, _prefix(honest.get("d", "")))
+    log.info("A5: forged d_%s' = d_%s * g mod p = %s...; proof field omitted",
+             index, index, _prefix(forged.get("d", "")))
+
+
+def _without_proof(body: dict) -> dict:
+    """Return a copy of an ``open-share`` body with the proof removed."""
+    stripped = dict(body)
+    stripped.pop("proof", None)
+    return stripped
+
+
 def _handle(opening: VaultOpening, name: str, body: dict, log) -> dict:
     return opening.handle(name, {"op": OPEN_OP, "body": body}, log)
 
@@ -138,7 +177,9 @@ def run_secure_demo(world: World, log) -> DemoOutcome:
     for name in HONEST[:2]:
         _handle(opening, name, honest_body(name), log)
 
-    forged = corrupt_share_body(honest_body(CHEATER))
+    honest = honest_body(CHEATER)
+    forged = corrupt_share_body(honest)
+    _log_forgery(log, honest, forged)
     try:
         _handle(opening, CHEATER, forged, log)
     except RequestRejected as exc:
@@ -153,18 +194,107 @@ def run_secure_demo(world: World, log) -> DemoOutcome:
 
 
 def run_weak_demo(world: World, log) -> DemoOutcome:
-    """``--weak no-proof`` server: accept the forged share; opening must fail."""
+    """``--weak no-proof`` server: accept the forged share; opening must fail.
+
+    In this weak mode members are allowed to send ``d_i`` without a proof, so the
+    honest shares are stripped too: the demo matches the stated scenario.
+    """
     opening = VaultOpening(world.founder_public_key, world.data_dir, weak={"no-proof"})
-    replies = [_handle(opening, CHEATER, corrupt_share_body(honest_body(CHEATER)), log)]
+    honest = honest_body(CHEATER)
+    forged = corrupt_share_body(honest)
+    _log_forgery(log, honest, forged)
+    replies = [_handle(opening, CHEATER, forged, log)]
     for name in HONEST[:2]:
-        replies.append(_handle(opening, name, honest_body(name), log))
+        replies.append(_handle(opening, name, _without_proof(honest_body(name)), log))
     return _outcome("weak-no-proof", replies[-1], opening)
 
 
-def main(argv: list[str] | None = None) -> int:
+def run_live_demo(log, *, host: str = HOST, port: int = SERVER_PORT,
+                  expect: str = "secure", name: str = CHEATER,
+                  timeout: float = SOCKET_TIMEOUT_SECONDS) -> LiveOutcome:
+    """Send the forged share to a running ``treasury.server`` as ``name``.
+
+    Only this member's identity, login secret and private share file are read;
+    the honest members must be run separately as their own programs. The share
+    travels through the normal M1 handshake, login and signed request inside the
+    AES-GCM channel, exactly like an honest ``--open`` session.
+    """
+    if expect not in ("secure", "weak"):
+        raise ValueError("expect must be 'secure' or 'weak'")
+    identity = member.load_identity(name)
+    honest = member.build_open_share_body(identity, log=log)  # reads only this member's share
+    forged = corrupt_share_body(honest)
+    _log_forgery(log, honest, forged)
+    log.info("A5: connecting to %s:%d as %s (expecting %s server)", host, port, name, expect)
+
+    try:
+        with closing(socket.create_connection((host, port), timeout=timeout)) as sock:
+            sock.settimeout(timeout)
+            reply = member.run_session(
+                sock, identity, log, handshake=client_handshake,
+                requests=[(OPEN_OP, forged)])[0]
+    except member.MemberError as exc:
+        rejected = str(exc)
+        log.info("A5: server rejected the forged share: %s", rejected)
+        if expect == "secure":
+            if "proof" not in rejected.lower():
+                raise RuntimeError(
+                    f"forged share rejected for an unexpected reason: {rejected}") from exc
+            return LiveOutcome(expect, accepted=False, rejected=rejected)
+        raise RuntimeError(
+            "weak server rejected the forged share; start it with --weak no-proof "
+            f"({rejected})") from exc
+
+    status = str(reply.get("status", ""))
+    used = tuple(reply.get("used", ()))
+    detail = str(reply.get("detail", ""))
+    log.info("A5: server reply: status=%s used=%s detail=%s",
+             status, list(used), detail or "-")
+    accepted = status.startswith("waiting") or status == "failed"
+    if expect == "weak":
+        if not accepted:
+            raise RuntimeError(
+                f"weak server did not accept the forged share (status={status!r})")
+        return LiveOutcome(expect, accepted=True, status=status, used=used, detail=detail)
+    raise RuntimeError(
+        "secure server accepted a share without a proof "
+        f"(status={status!r}); was it started with --weak no-proof?")
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="A5 corrupted decryption-share attack")
-    parser.parse_args(argv)
+    parser.add_argument("--live", action="store_true",
+                        help="act as a member against a running treasury.server")
+    parser.add_argument("--host", default=HOST, help="server host for --live")
+    parser.add_argument("--port", type=int, default=SERVER_PORT, help="server port for --live")
+    parser.add_argument("--expect", choices=("secure", "weak"), default="secure",
+                        help="expected server mode for --live (default: secure)")
+    parser.add_argument("--name", default=CHEATER, choices=member.MEMBER_NAMES,
+                        help="member identity to act as (default: M3)")
+    parser.add_argument("--timeout", type=float, default=SOCKET_TIMEOUT_SECONDS,
+                        help="socket timeout in seconds for --live")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     log = get_logger("a5")
+
+    if args.live:
+        try:
+            outcome = run_live_demo(log, host=args.host, port=args.port,
+                                    expect=args.expect, name=args.name,
+                                    timeout=args.timeout)
+        except (member.MemberError, OSError, RuntimeError, ValueError) as exc:
+            log.error("A5 live attack did not reach the expected outcome: %s", exc)
+            return 1
+        if outcome.expect == "secure":
+            log.info("SUMMARY: secure server rejected the forged share from %s", args.name)
+        else:
+            log.info("SUMMARY: weak no-proof server accepted the forged share from %s "
+                     "(status=%s used=%s); run M1 and M2 to finish the round",
+                     args.name, outcome.status, list(outcome.used))
+        return 0
 
     with tempfile.TemporaryDirectory(prefix="a5-demo-") as tmp:
         with temporary_data_dir(Path(tmp)):
