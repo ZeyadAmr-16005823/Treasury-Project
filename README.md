@@ -139,14 +139,56 @@ members. The threshold `t` and member count `n` are read from the signed vault
 (`python -m treasury.founder --setup-vault --t 2 --n 4`), so no server change is needed for other
 values.
 
-For the A5 comparison start the server with `python -m treasury.server --weak no-proof`: proofs are
-not checked, so a corrupted share is combined and the vault decryption fails. The corrupted share
-is `d₃·g mod p` with the `proof` field removed; it is submitted by Member 4's A5 module
-(`python -m attacks.a5_cheating_member`, owned by Member 4 and delivered in his M2 PR). Restart the
-server without `--weak` and send the same request: the server logs `proof check ... INVALID` and
-replies `invalid decryption proof`, and the vault opens with the remaining honest members. The
-unit tests reproduce both sides through the real channel, login, signed requests and server
-(`tests/test_server_m2.py`).
+### A5 — a member submits a corrupted share without a proof
+
+The attack is `d₃' = d₃ · g mod p` with the `proof` field removed. It is owned by Member 4 and
+implemented in `attacks/a5_cheating_member.py`. In `--live` mode the script acts as **M3 only**: it
+reads M3's identity and private share, forges the share, and sends it to a running server through
+the normal handshake, login and signed request inside the AES-GCM channel. Honest members are run
+separately as their own programs, so no program reads another member's private files.
+
+Step 1 — start the secure server (Terminal 1):
+
+```bash
+python -m treasury.server
+```
+
+Step 2 — send the forged M3 share (Terminal 2). The server rejects it with
+`missing decryption proof`:
+
+```bash
+python -m attacks.a5_cheating_member --live --expect secure
+```
+
+Step 3 — start the weak server and send the same forged share:
+
+```bash
+python -m treasury.server --weak no-proof                    # Terminal 1
+python -m attacks.a5_cheating_member --live --expect weak    # Terminal 2
+```
+
+The weak server logs `WEAK no-proof: accepting d_3=... WITHOUT checking any proof` and replies
+`waiting (1/3)`. Complete the round with two honest members:
+
+```bash
+python -m treasury.member --name M1 --open     # waiting (2/3)
+python -m treasury.member --name M2 --open     # failed; the vault does not open
+```
+
+Step 4 — restart the secure server, repeat Step 2, then let the honest members open the vault:
+
+```bash
+python -m treasury.member --name M1 --open     # waiting (1/3)
+python -m treasury.member --name M2 --open     # waiting (2/3)
+python -m treasury.member --name M4 --open     # opened
+```
+
+The secure server rejects the forged share and still opens with M1, M2 and M4, showing that proof
+verification contains the attack.
+
+`python -m attacks.a5_cheating_member` without `--live` runs a self-contained offline simulation
+in a temporary directory (no server, no `runtime/data`); the unit tests use it for speed. The
+live path is also covered by `tests/test_a5_cheating_member.py` through the real TCP server.
 
 ## Project layout
 
