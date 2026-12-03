@@ -286,18 +286,24 @@ class FounderVaultTests(unittest.TestCase):
         vault = json.loads((generation / "public" / "vault.json").read_text())
         m = pow(G, known_u, P)
         key = vault_key(m, vault["c1"], vault["c2"], vault["commitments_digest"])
-        secret_forms = [
-            format(known_s, "x"), format(known_u, "x"), format(known_r, "x"),
-            format(m, "0512x"), key.hex(),
-        ]
+        # Persisted scalars and group elements use the canonical 512-hex form.
+        # Checking the unpadded 4-hex forms made this test flaky: a short value
+        # such as "3039" can occur by chance inside a random 512-hex share.
+        secret_forms = {
+            "s": format(known_s, "0512x"),
+            "u": format(known_u, "0512x"),
+            "r": format(known_r, "0512x"),
+            "m": format(m, "0512x"),
+            "key": key.hex(),
+        }
         forbidden = {"s", "u", "r", "m", "key", "a0", "a1", "a2"}
         paths = list(generation.rglob("*.json")) + [
             founder.member_share_path(f"M{i}", current["generation"]) for i in range(1, 6)
         ]
         for path in paths:
             text = path.read_text(encoding="utf-8")
-            for form in secret_forms:
-                self.assertNotIn(form, text, f"{form[:8]}... appeared in {path.name}")
+            for label, form in secret_forms.items():
+                self.assertNotIn(form, text, f"{label}={form[:8]}... appeared in {path.name}")
             data = json.loads(text)
             if path.name == "share.json":
                 self.assertEqual(set(data), {"index", "generation", "s_i"})
